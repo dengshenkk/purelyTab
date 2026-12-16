@@ -311,6 +311,7 @@ class WindowManager {
         var appIndexMap: [pid_t: Int] = [:]
         var sameAppZOrder: [pid_t: Int] = [:]  // 跟踪同应用窗口的 z-order 索引
         var seenSemanticKeys = Set<String>()
+        var seenWindowTitles = Set<String>()  // 纯语义 key（pid:title），供 Step E 跨步骤去重
 
         for info in windowList {
             guard let ownerName = info[kCGWindowOwnerName as String] as? String,
@@ -351,6 +352,7 @@ class WindowManager {
             let uniqueKey = "\(windowID):\(semanticKey)"
             if seenSemanticKeys.contains(uniqueKey) { continue }
             seenSemanticKeys.insert(uniqueKey)
+            seenWindowTitles.insert(semanticKey)
 
             let idx = appIndexMap[pid, default: 0] + 1
             appIndexMap[pid] = idx
@@ -379,8 +381,8 @@ class WindowManager {
             for windowData in windowDataList where windowData.isMinimized {
                 let title = windowData.title
                 let semanticKey = windowSemanticKey(processId: pid, title: title, ownerName: appName)
-                if seenSemanticKeys.contains(semanticKey) { continue }
-                seenSemanticKeys.insert(semanticKey)
+                if seenWindowTitles.contains(semanticKey) { continue }
+                seenWindowTitles.insert(semanticKey)
 
                 minimizedIdx += 1
                 let idx = appIndexMap[pid, default: 0] + 1
