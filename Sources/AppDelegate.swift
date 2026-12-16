@@ -26,6 +26,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 同步开机启动设置
         LaunchAgentManager.shared.setEnabled(SettingsManager.shared.launchAtLogin)
+        NSApp.appearance = SettingsManager.shared.resolvedAppearance()
 
         NSApp.setActivationPolicy(.accessory)
         print("PurelyTab launched")
@@ -178,6 +179,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         selectWindow(windows[selectedIndex])
+    }
+
+    func selectWindow(at index: Int) {
+        guard index >= 0 && index < windows.count else { return }
+        selectedIndex = index
+        selectWindow(windows[index])
     }
 
     @objc private func openSettings() {
