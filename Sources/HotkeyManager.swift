@@ -280,6 +280,32 @@ class HotkeyManager {
             return nil
         }
 
+        // Arrow Up = 126, Arrow Down = 125
+        if manager.isPanelVisible && (keyCode == 126 || keyCode == 125) {
+            DispatchQueue.main.async {
+                if keyCode == 126 {
+                    manager.appDelegate?.navigatePrevious()
+                } else {
+                    manager.appDelegate?.navigateNext()
+                }
+            }
+            return nil
+        }
+
+        // Number keys 1-9 (top row & numpad)
+        if manager.isPanelVisible {
+            let numberKeyIndexMap: [Int64: Int] = [
+                18: 0, 19: 1, 20: 2, 21: 3, 23: 4, 22: 5, 26: 6, 28: 7, 25: 8,
+                83: 0, 84: 1, 85: 2, 86: 3, 87: 4, 88: 5, 89: 6, 91: 7, 92: 8
+            ]
+            if let targetIndex = numberKeyIndexMap[keyCode] {
+                DispatchQueue.main.async {
+                    manager.appDelegate?.selectWindow(at: targetIndex)
+                }
+                return nil
+            }
+        }
+
         return Unmanaged.passRetained(event)
     }
 }

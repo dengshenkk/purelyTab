@@ -60,12 +60,35 @@ struct SettingsView: View {
                             .foregroundColor(.secondary)
                     }
 
+                    // 外观设置
+                    SettingsSection(icon: "circle.lefthalf.filled", title: "外观模式") {
+                        Picker("", selection: Binding(
+                            get: { settings.appearanceMode },
+                            set: { newValue in
+                                settings.appearanceMode = newValue
+                                settings.save()
+                                NSApp.appearance = settings.resolvedAppearance()
+                            }
+                        )) {
+                            Text("自动").tag("auto")
+                            Text("浅色").tag("light")
+                            Text("深色").tag("dark")
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+
+                        Text("自动模式将跟随 macOS 系统浅色/深色外观同步切换")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+
                     // 操作说明
                     SettingsSection(icon: "keyboard", title: "快捷键说明") {
                         VStack(alignment: .leading, spacing: 6) {
                             ShortcutRow(key: "\(getModifierSymbol()) + Tab", action: "打开窗口列表")
                             ShortcutRow(key: "Tab", action: "下一个窗口")
                             ShortcutRow(key: "Shift + Tab", action: "上一个窗口")
+                            ShortcutRow(key: "1 - 9", action: "按序号直接切换窗口")
                             ShortcutRow(key: "\(getModifierSymbol()) + `", action: "切换同应用窗口")
                             ShortcutRow(key: "松开 \(getModifierSymbol())", action: "选择当前窗口")
                             ShortcutRow(key: "Esc", action: "取消")

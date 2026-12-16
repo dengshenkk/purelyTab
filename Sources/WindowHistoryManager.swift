@@ -36,7 +36,15 @@ class WindowHistoryManager {
     /// 快速查找索引（用于去重）
     private var historyIndex: [String: Int] = [:]
 
-    private init() {}
+    /// 窗口使用次数统计（持久化到 UserDefaults，key: ownerName::windowName）
+    private var usageCounts: [String: Int] = [:]
+    private let usageCountsKey = "PurelyTab.windowUsageCounts"
+
+    private init() {
+        if let saved = UserDefaults.standard.dictionary(forKey: usageCountsKey) as? [String: Int] {
+            usageCounts = saved
+        }
+    }
 
     // MARK: - Public API
 
@@ -63,6 +71,9 @@ class WindowHistoryManager {
 
         // 插入到最前面
         history.insert(item, at: 0)
+        let statKey = usageKey(ownerName: ownerName, windowName: windowName, processId: processId, windowID: windowID)
+        usageCounts[statKey, default: 0] += 1
+        UserDefaults.standard.set(usageCounts, forKey: usageCountsKey)
 
         // 限制数量
         if history.count > maxHistoryCount {
@@ -82,6 +93,24 @@ class WindowHistoryManager {
     func historyWeight(for windowID: CGWindowID, processId: pid_t) -> Int {
         let key = "\(processId):\(windowID)"
         return historyIndex[key] ?? Int.max
+    }
+
+    /// 获取窗口的使用次数
+    func usageCount(for window: WindowInfo) -> Int {
+        let statKey = usageKey(
+            ownerName: window.ownerName,
+            windowName: window.windowName,
+            processId: window.processId,
+            windowID: window.id
+        )
+        return usageCounts[statKey] ?? 0
+    }
+
+    private func usageKey(ownerName: String, windowName: String, processId: pid_t, windowID: CGWindowID) -> String {
+        if !windowName.isEmpty && windowName != ownerName {
+            return "\(ownerName)::\(windowName)"
+        }
+        return "\(ownerName)::\(processId):\(windowID)"
     }
 
     /// 检查窗口是否在历史中
@@ -108,6 +137,8 @@ class WindowHistoryManager {
     func clear() {
         history.removeAll()
         historyIndex.removeAll()
+        usageCounts.removeAll()
+        UserDefaults.standard.removeObject(forKey: usageCountsKey)
     }
 
     // MARK: - Private

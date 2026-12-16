@@ -1,5 +1,8 @@
 import Cocoa
 
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
+
 struct WindowInfo: Identifiable {
     let id: CGWindowID
     let ownerName: String
@@ -25,9 +28,26 @@ struct WindowInfo: Identifiable {
 /// 后台缓存中存储的窗口属性值（真实数据，非 AX 引用句柄）
 /// 主线程 updateWindowList 纯内存读取，零 IPC
 struct CachedWindowData {
+    let windowID: CGWindowID?
     let title: String
     let position: CGPoint
+    let size: CGSize
     let isMinimized: Bool
+    let role: String
+    let subrole: String
+
+    var isStandardWindow: Bool {
+        if !role.isEmpty && role != (kAXWindowRole as String) {
+            return false
+        }
+        if !subrole.isEmpty && subrole != (kAXStandardWindowSubrole as String) {
+            return false
+        }
+        if size.width > 0 && size.height > 0 && (size.width < 50 || size.height < 50) {
+            return false
+        }
+        return true
+    }
 }
 
 class WindowManager {
@@ -88,35 +108,9 @@ class WindowManager {
             var newCache: [pid_t: [CachedWindowData]] = [:]
             for app in regularApps {
                 let pid = app.processIdentifier
-                let appRef = AXUIElementCreateApplication(pid)
-                var val: CFTypeRef?
-                guard AXUIElementCopyAttributeValue(appRef, kAXWindowsAttribute as CFString, &val) == .success,
-                      let axWindows = val as? [AXUIElement] else { continue }
-
-                // per-app timeout：单个 app 的 AX 读取最多 50ms
-                var windowDataList: [CachedWindowData] = []
-                let workItem = DispatchWorkItem {
-                    for axWindow in axWindows {
-                        var titleVal: CFTypeRef?, posVal: CFTypeRef?, minVal: CFTypeRef?
-                        AXUIElementCopyAttributeValue(axWindow, kAXTitleAttribute as CFString, &titleVal)
-                        AXUIElementCopyAttributeValue(axWindow, kAXPositionAttribute as CFString, &posVal)
-                        AXUIElementCopyAttributeValue(axWindow, kAXMinimizedAttribute as CFString, &minVal)
-
-                        let title = titleVal as? String ?? ""
-                        var point = CGPoint.zero
-                        if let pos = posVal { AXValueGetValue(pos as! AXValue, .cgPoint, &point) }
-                        let isMinimized = minVal as? Bool ?? false
-
-                        windowDataList.append(CachedWindowData(title: title, position: point, isMinimized: isMinimized))
-                    }
+                if let windowDataList = self.readAXWindowData(for: pid) {
+                    newCache[pid] = windowDataList
                 }
-                workItem.perform()
-                if workItem.wait(timeout: .now() + perAppAXTimeout) == .timedOut {
-                    workItem.cancel()
-                    // 超时时仍保留已读取的部分数据
-                }
-
-                newCache[pid] = windowDataList
             }
 
             let elapsed = (CACurrentMediaTime() - t0) * 1000
@@ -150,38 +144,12 @@ class WindowManager {
         print("[OnDemand] Starting AX refresh for pid=\(pid)")
         let t0 = CACurrentMediaTime()
 
-        let appRef = AXUIElementCreateApplication(pid)
-        var val: CFTypeRef?
-
-        guard AXUIElementCopyAttributeValue(appRef, kAXWindowsAttribute as CFString, &val) == .success,
-              let axWindows = val as? [AXUIElement] else {
+        guard let windowDataList = readAXWindowData(for: pid) else {
             print("[OnDemand] Failed to get windows for pid=\(pid)")
             return
         }
 
-        print("[OnDemand] Found \(axWindows.count) windows for pid=\(pid)")
-
-        var windowDataList: [CachedWindowData] = []
-        var minimizedCount = 0
-        for (idx, axWindow) in axWindows.enumerated() {
-            var titleVal: CFTypeRef?, posVal: CFTypeRef?, minVal: CFTypeRef?
-            AXUIElementCopyAttributeValue(axWindow, kAXTitleAttribute as CFString, &titleVal)
-            AXUIElementCopyAttributeValue(axWindow, kAXPositionAttribute as CFString, &posVal)
-            AXUIElementCopyAttributeValue(axWindow, kAXMinimizedAttribute as CFString, &minVal)
-
-            let title = titleVal as? String ?? ""
-            var point = CGPoint.zero
-            if let pos = posVal { AXValueGetValue(pos as! AXValue, .cgPoint, &point) }
-            let isMinimized = minVal as? Bool ?? false
-
-            if isMinimized {
-                minimizedCount += 1
-                print("[OnDemand]   Window[\(idx)] MINIMIZED: '\(title)'")
-            }
-
-            windowDataList.append(CachedWindowData(title: title, position: point, isMinimized: isMinimized))
-        }
-
+        let minimizedCount = windowDataList.filter { $0.isMinimized }.count
         let elapsed = (CACurrentMediaTime() - t0) * 1000
         print("[OnDemand] AX refresh completed: \(elapsed)ms, \(windowDataList.count) windows, \(minimizedCount) minimized")
 
@@ -189,6 +157,61 @@ class WindowManager {
             self?.cachedWindowData[pid] = windowDataList
             print("[OnDemand] Cache updated for pid=\(pid)")
         }
+    }
+
+    private func readAXWindowData(for pid: pid_t) -> [CachedWindowData]? {
+        let appRef = AXUIElementCreateApplication(pid)
+        var val: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appRef, kAXWindowsAttribute as CFString, &val) == .success,
+              let axWindows = val as? [AXUIElement] else {
+            return nil
+        }
+
+        var windowDataList: [CachedWindowData] = []
+        windowDataList.reserveCapacity(axWindows.count)
+
+        for axWindow in axWindows {
+            var titleVal: CFTypeRef?, posVal: CFTypeRef?, sizeVal: CFTypeRef?, minVal: CFTypeRef?, roleVal: CFTypeRef?, subroleVal: CFTypeRef?
+            AXUIElementCopyAttributeValue(axWindow, kAXTitleAttribute as CFString, &titleVal)
+            AXUIElementCopyAttributeValue(axWindow, kAXPositionAttribute as CFString, &posVal)
+            AXUIElementCopyAttributeValue(axWindow, kAXSizeAttribute as CFString, &sizeVal)
+            AXUIElementCopyAttributeValue(axWindow, kAXMinimizedAttribute as CFString, &minVal)
+            AXUIElementCopyAttributeValue(axWindow, kAXRoleAttribute as CFString, &roleVal)
+            AXUIElementCopyAttributeValue(axWindow, kAXSubroleAttribute as CFString, &subroleVal)
+
+            let title = titleVal as? String ?? ""
+            var point = CGPoint.zero
+            if let pos = posVal, CFGetTypeID(pos) == AXValueGetTypeID() {
+                AXValueGetValue(pos as! AXValue, .cgPoint, &point)
+            }
+            var size = CGSize.zero
+            if let sz = sizeVal, CFGetTypeID(sz) == AXValueGetTypeID() {
+                AXValueGetValue(sz as! AXValue, .cgSize, &size)
+            }
+            let isMinimized = minVal as? Bool ?? false
+            let role = roleVal as? String ?? ""
+            let subrole = subroleVal as? String ?? ""
+            let windowID = cgWindowID(for: axWindow)
+
+            windowDataList.append(CachedWindowData(
+                windowID: windowID,
+                title: title,
+                position: point,
+                size: size,
+                isMinimized: isMinimized,
+                role: role,
+                subrole: subrole
+            ))
+        }
+
+        return windowDataList
+    }
+
+    private func cgWindowID(for axWindow: AXUIElement) -> CGWindowID? {
+        var windowID: CGWindowID = 0
+        let result = _AXUIElementGetWindow(axWindow, &windowID)
+        guard result == .success, windowID != kCGNullWindowID else { return nil }
+        return windowID
     }
 
     // MARK: - Icon
@@ -292,6 +315,14 @@ class WindowManager {
 
         // ── Step C: AX data cache snapshot (纯内存) ──
         let currentWindowData = cachedWindowData
+        var axDataByWindowID: [CGWindowID: CachedWindowData] = [:]
+        for windowDataList in currentWindowData.values {
+            for data in windowDataList {
+                if let wid = data.windowID {
+                    axDataByWindowID[wid] = data
+                }
+            }
+        }
         let u3 = CACurrentMediaTime()
         print(String(format: "[TIMING]   C) AX data cache snapshot:     %.1f ms  (%d pids)", (u3-u2)*1000, currentWindowData.count))
 
@@ -309,9 +340,8 @@ class WindowManager {
         var result: [WindowInfo] = []
         var byApp: [String: [WindowInfo]] = [:]
         var appIndexMap: [pid_t: Int] = [:]
-        var sameAppZOrder: [pid_t: Int] = [:]  // 跟踪同应用窗口的 z-order 索引
-        var seenSemanticKeys = Set<String>()
-        var seenWindowTitles = Set<String>()  // 纯语义 key（pid:title），供 Step E 跨步骤去重
+        var samePositionBucketCount: [String: Int] = [:]
+        var seenWindowIDs = Set<CGWindowID>()
 
         for info in windowList {
             guard let ownerName = info[kCGWindowOwnerName as String] as? String,
@@ -321,6 +351,7 @@ class WindowManager {
             if pid == getpid() { continue }
             if menuBarApps.contains(pid) { continue }
             if ownerName == "Window Server" || ownerName == "Dock" { continue }
+            if seenWindowIDs.contains(windowID) { continue }
 
             let layer = info[kCGWindowLayer as String] as? Int ?? 0
             if layer != 0 { continue }
@@ -335,24 +366,31 @@ class WindowManager {
             let bx = boundsDict["X"] ?? 0, by = boundsDict["Y"] ?? 0
             let cgName = info[kCGWindowName as String] as? String ?? ""
 
-            // 计算当前窗口在同应用中的 z-order 索引（CG 和 AX 都按 z-order 排列，用于位置冲突时按索引匹配）
-            let zIndex = sameAppZOrder[pid, default: 0]
-            sameAppZOrder[pid] = zIndex + 1
+            let resolvedName: String
+            if let exactAX = axDataByWindowID[windowID] {
+                if !exactAX.isStandardWindow { continue }
+                if !exactAX.title.isEmpty && exactAX.title != ownerName {
+                    resolvedName = exactAX.title
+                } else if !cgName.isEmpty && cgName != ownerName {
+                    resolvedName = cgName
+                } else {
+                    resolvedName = ownerName
+                }
+            } else {
+                let posBucketKey = "\(pid):\(Int(bx / 20)):\(Int(by / 20))"
+                let bucketIndex = samePositionBucketCount[posBucketKey, default: 0]
+                samePositionBucketCount[posBucketKey] = bucketIndex + 1
 
-            let resolvedName = resolveWindowNameFromCache(
-                cgWindowName: cgName, ownerName: ownerName,
-                processId: pid, boundsX: bx, boundsY: by,
-                windowDataCache: currentWindowData,
-                visibleWindowPositions: visibleWindowPositions,
-                windowZOrderIndex: zIndex
-            )
+                resolvedName = resolveWindowNameFromCache(
+                    cgWindowName: cgName, ownerName: ownerName,
+                    processId: pid, boundsX: bx, boundsY: by,
+                    windowDataCache: currentWindowData,
+                    visibleWindowPositions: visibleWindowPositions,
+                    windowZOrderIndex: bucketIndex
+                )
+            }
 
-            let semanticKey = windowSemanticKey(processId: pid, title: resolvedName, ownerName: ownerName)
-            // 使用 CGWindowID + semanticKey 组合去重，避免相同标题的不同窗口被错误去重
-            let uniqueKey = "\(windowID):\(semanticKey)"
-            if seenSemanticKeys.contains(uniqueKey) { continue }
-            seenSemanticKeys.insert(uniqueKey)
-            seenWindowTitles.insert(semanticKey)
+            seenWindowIDs.insert(windowID)
 
             let idx = appIndexMap[pid, default: 0] + 1
             appIndexMap[pid] = idx
@@ -378,22 +416,26 @@ class WindowManager {
             let bundleId = bundleIdentifier(for: pid)
 
             var minimizedIdx = 0
-            for windowData in windowDataList where windowData.isMinimized {
+            for windowData in windowDataList where windowData.isMinimized && windowData.isStandardWindow {
                 let title = windowData.title
-                let semanticKey = windowSemanticKey(processId: pid, title: title, ownerName: appName)
-                if seenWindowTitles.contains(semanticKey) { continue }
-                seenWindowTitles.insert(semanticKey)
+                let resolvedID: CGWindowID
+                if let realID = windowData.windowID {
+                    if seenWindowIDs.contains(realID) { continue }
+                    resolvedID = realID
+                } else {
+                    minimizedIdx += 1
+                    let titleHash = UInt32(truncatingIfNeeded: UInt(bitPattern: title.hashValue) & 0xFFFFF)
+                    resolvedID = CGWindowID(0xF0000000) | (CGWindowID(pid & 0xFFF) << 20)
+                        | CGWindowID(minimizedIdx & 0xFF) | titleHash
+                    if seenWindowIDs.contains(resolvedID) { continue }
+                }
+                seenWindowIDs.insert(resolvedID)
 
-                minimizedIdx += 1
                 let idx = appIndexMap[pid, default: 0] + 1
                 appIndexMap[pid] = idx
 
-                let titleHash = UInt32(truncatingIfNeeded: UInt(bitPattern: title.hashValue) & 0xFFFFF)
-                let pseudoID = CGWindowID(0xF0000000) | (CGWindowID(pid & 0xFFF) << 20)
-                    | CGWindowID(minimizedIdx & 0xFF) | titleHash
-
                 let item = WindowInfo(
-                    id: pseudoID, ownerName: appName,
+                    id: resolvedID, ownerName: appName,
                     windowName: title, processId: pid, bundleIdentifier: bundleId,
                     boundsX: 0, boundsY: 0, indexInApp: idx, isMinimized: true
                 )
@@ -412,27 +454,31 @@ class WindowManager {
             let appName = NSRunningApplication(processIdentifier: fpid)?.localizedName ?? "Unknown"
             let bundleId = bundleIdentifier(for: fpid)
 
-            // 收集 Step D 已有的 CGWindowID，用于去重
-            let existingWindowIDs = Set(result.map { $0.id })
-
             var extraIdx = 0
-            for windowData in windowDataList where !windowData.isMinimized {
+            for windowData in windowDataList where !windowData.isMinimized && windowData.isStandardWindow {
                 let axTitle = windowData.title
-                if axTitle.isEmpty { continue }
 
-                // 从 allSpacesWindowList 中查找真实的 CGWindowID
                 let matchedWindowID: CGWindowID? = {
+                    if let exactID = windowData.windowID {
+                        return exactID
+                    }
                     for info in allSpacesWindowList {
                         guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
                               pid == fpid,
                               let wID = info[kCGWindowNumber as String] as? CGWindowID else { continue }
-                        // 匹配标题
+                        if seenWindowIDs.contains(wID) { continue }
+                        let layer = info[kCGWindowLayer as String] as? Int ?? 0
+                        if layer != 0 { continue }
+                        let alpha = info[kCGWindowAlpha as String] as? CGFloat ?? 1
+                        if alpha <= 0 { continue }
+                        guard let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+                        let w = boundsDict["Width"] ?? 0, h = boundsDict["Height"] ?? 0
+                        if w < 50 || h < 50 { continue }
+
                         let cgName = info[kCGWindowName as String] as? String ?? ""
-                        if cgName == axTitle {
+                        if !axTitle.isEmpty && cgName == axTitle {
                             return wID
                         }
-                        // 匹配位置
-                        guard let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
                         let bx = boundsDict["X"] ?? 0, by = boundsDict["Y"] ?? 0
                         if abs(bx - windowData.position.x) < 20 && abs(by - windowData.position.y) < 20 {
                             return wID
@@ -442,9 +488,8 @@ class WindowManager {
                 }()
 
                 guard let realWindowID = matchedWindowID else { continue }
-
-                // 如果这个 CGWindowID 已经在 Step D 中添加过，跳过
-                if existingWindowIDs.contains(realWindowID) { continue }
+                if seenWindowIDs.contains(realWindowID) { continue }
+                seenWindowIDs.insert(realWindowID)
 
                 extraIdx += 1
                 let idx = appIndexMap[fpid, default: 0] + 1
@@ -452,7 +497,8 @@ class WindowManager {
 
                 let item = WindowInfo(
                     id: realWindowID, ownerName: appName,
-                    windowName: axTitle, processId: fpid, bundleIdentifier: bundleId,
+                    windowName: axTitle.isEmpty ? appName : axTitle,
+                    processId: fpid, bundleIdentifier: bundleId,
                     boundsX: windowData.position.x, boundsY: windowData.position.y,
                     indexInApp: idx, isMinimized: false
                 )
@@ -476,17 +522,25 @@ class WindowManager {
         lastUpdateTime = now
     }
 
-    /// 重排窗口：当前最前应用优先，然后按历史
+    /// 重排窗口：按使用频率降序，同频率按最近使用和当前前台应用排序
     private func reSortWindows(_ arr: inout [WindowInfo], frontmostPid: pid_t?) {
         WindowHistoryManager.shared.cleanupClosedWindows(activeWindows: arr)
         arr.sort { w1, w2 in
+            let c1 = WindowHistoryManager.shared.usageCount(for: w1)
+            let c2 = WindowHistoryManager.shared.usageCount(for: w2)
+            if c1 != c2 {
+                return c1 > c2
+            }
+            let w1h = WindowHistoryManager.shared.historyWeight(for: w1.id, processId: w1.processId)
+            let w2h = WindowHistoryManager.shared.historyWeight(for: w2.id, processId: w2.processId)
+            if w1h != w2h {
+                return w1h < w2h
+            }
             if let fpid = frontmostPid {
                 if w1.processId == fpid && w2.processId != fpid { return true }
                 if w2.processId == fpid && w1.processId != fpid { return false }
             }
-            let w1h = WindowHistoryManager.shared.historyWeight(for: w1.id, processId: w1.processId)
-            let w2h = WindowHistoryManager.shared.historyWeight(for: w2.id, processId: w2.processId)
-            return w1h < w2h
+            return false
         }
     }
 
@@ -589,7 +643,7 @@ class WindowManager {
         // 收集所有位置匹配的窗口，且该位置在当前 Space 可见（±20px 范围内）
         var matches: [String] = []
 
-        for windowData in windowDataList {
+        for windowData in windowDataList where windowData.isStandardWindow && !windowData.isMinimized {
             let pos = windowData.position
             // 1. 检查这个 AX 窗口是否与目标位置匹配（±20px）
             if abs(pos.x - boundsX) < 20 && abs(pos.y - boundsY) < 20 {
@@ -617,6 +671,13 @@ class WindowManager {
     }
 
     private func bestMatchingAXWindow(for window: WindowInfo, in axWindows: [AXUIElement], cgWindows: [[String: Any]] = []) -> AXUIElement? {
+        // 策略0：通过 _AXUIElementGetWindow 精确匹配 CGWindowID
+        if window.id != kCGNullWindowID {
+            if let exactMatch = axWindows.first(where: { cgWindowID(for: $0) == window.id }) {
+                return exactMatch
+            }
+        }
+
         // 策略0：通过 CGWindowID + z-order 索引精确匹配（解决最大化窗口位置相同的问题）
         // CGWindowList 和 AXWindows 都按 z-order 返回窗口，顺序一致
         // 找到目标窗口在 CGWindowList 中的位置，然后取 AX 列表中同索引的元素
