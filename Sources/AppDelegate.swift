@@ -96,40 +96,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let t0 = CACurrentMediaTime()
 
         lastFrontmostApp = NSWorkspace.shared.frontmostApplication
-        let pid = lastFrontmostApp?.processIdentifier
-        print("[SameApp] Opening for pid=\(pid ?? 0)")
+        guard let frontmostApp = lastFrontmostApp else {
+            hideWindowSwitcher()
+            return
+        }
+        let pid = frontmostApp.processIdentifier
+        print("[SameApp] Opening for pid=\(pid)")
 
         // 强制刷新 CGWindowList（绕过 1.5s 缓存）
-        windowManager.updateWindowList(frontmostPid: lastFrontmostApp?.processIdentifier, forceRefresh: true)
+        windowManager.updateWindowList(frontmostPid: pid, forceRefresh: true)
         let t1 = CACurrentMediaTime()
         print(String(format: "[TIMING] sameApp updateWindowList: %.1f ms", (t1-t0)*1000))
 
-        // 异步刷新 AX 数据
-        if let pid = pid {
-            print("[SameApp] Starting async AX refresh for pid=\(pid)")
-            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-                self?.windowManager.refreshAXCacheForApp(pid: pid)
-                DispatchQueue.main.async {
-                    print("[SameApp] AX refresh callback, panel=\(self?.windowSwitcherPanel != nil)")
-                    if self?.windowSwitcherPanel != nil {
-                        print("[SameApp] Calling updateSameAppWindowList")
-                        self?.updateSameAppWindowList()
-                    } else {
-                        print("[SameApp] Panel already closed, skipping update")
-                    }
-                }
-            }
-        }
-
-        if let frontmostApp = lastFrontmostApp {
-            let bundleId = frontmostApp.bundleIdentifier ?? ""
-            windows = windowManager.getWindowsForApp(bundleId: bundleId)
-            print("[SameApp] Initial windows count: \(windows.count), bundleId=\(bundleId)")
-            for (idx, win) in windows.enumerated() {
-                print("[SameApp]   Window[\(idx)]: '\(win.windowName)' minimized=\(win.isMinimized)")
-            }
-        } else {
-            windows = []
+        windows = windowManager.getWindowsForApp(processId: pid)
+        print("[SameApp] Initial windows count: \(windows.count), pid=\(pid)")
+        for (idx, win) in windows.enumerated() {
+            print("[SameApp]   Window[\(idx)]: '\(win.windowName)' minimized=\(win.isMinimized)")
         }
 
         selectedIndex = sameAppCurrentWindowIndex() ?? 0
@@ -140,23 +122,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         print(String(format: "[TIMING] sameApp TOTAL: %.1f ms", (t2-t0)*1000))
 
         hotkeyManager.setPanelVisible(true, sameApp: true)
+
+        // AX 刷新只更新本次打开的面板，避免旧回调覆盖后来打开的切换器。
+        guard let panel = windowSwitcherPanel else { return }
+        print("[SameApp] Starting async AX refresh for pid=\(pid)")
+        DispatchQueue.global(qos: .userInteractive).async { [weak self, weak panel] in
+            self?.windowManager.refreshAXCacheForApp(pid: pid)
+            DispatchQueue.main.async { [weak self, weak panel] in
+                guard let self, let panel, self.windowSwitcherPanel === panel else {
+                    print("[SameApp] Panel already closed or replaced, skipping update")
+                    return
+                }
+                self.updateSameAppWindowList(processId: pid)
+            }
+        }
     }
 
-    private func updateSameAppWindowList() {
-        guard let frontmostApp = lastFrontmostApp else {
-            print("[SameApp] updateSameAppWindowList: no frontmostApp")
-            return
-        }
-
-        print("[SameApp] updateSameAppWindowList: refreshing for pid=\(frontmostApp.processIdentifier)")
-        windowManager.updateWindowList(frontmostPid: frontmostApp.processIdentifier, forceRefresh: true)
-        let bundleId = frontmostApp.bundleIdentifier ?? ""
-        windows = windowManager.getWindowsForApp(bundleId: bundleId)
+    private func updateSameAppWindowList(processId: pid_t) {
+        let selectedWindowID = windows.indices.contains(selectedIndex) ? windows[selectedIndex].id : nil
+        print("[SameApp] updateSameAppWindowList: refreshing for pid=\(processId)")
+        windowManager.updateWindowList(frontmostPid: processId, forceRefresh: true)
+        windows = windowManager.getWindowsForApp(processId: processId)
         print("[SameApp] Updated windows count: \(windows.count)")
         for (idx, win) in windows.enumerated() {
             print("[SameApp]   Updated[\(idx)]: '\(win.windowName)' minimized=\(win.isMinimized)")
         }
 
+        guard !windows.isEmpty else {
+            hideWindowSwitcher()
+            return
+        }
+        selectedIndex = windows.firstIndex { $0.id == selectedWindowID }
+            ?? min(max(0, selectedIndex), windows.count - 1)
         windowSwitcherPanel?.updateWindows(windows, selectedIndex: selectedIndex)
         print("[SameApp] Panel updated")
     }

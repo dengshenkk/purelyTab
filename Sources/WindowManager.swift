@@ -68,6 +68,17 @@ class WindowManager {
 
     private let preloadQueue = DispatchQueue(label: "com.purelytab.preload", qos: .utility)
     private var isPreloading = false
+    private let windowListProvider: (CGWindowListOption) -> [[String: Any]]?
+    private let bundleIdentifierProvider: (pid_t) -> String?
+
+    init(windowListProvider: @escaping (CGWindowListOption) -> [[String: Any]]? = { options in
+        CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]]
+    }, bundleIdentifierProvider: @escaping (pid_t) -> String? = { pid in
+        NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+    }) {
+        self.windowListProvider = windowListProvider
+        self.bundleIdentifierProvider = bundleIdentifierProvider
+    }
 
     // MARK: - Init / Cache Warmup
 
@@ -296,7 +307,7 @@ class WindowManager {
 
         // ── Step A: CGWindowList ──
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+        guard let windowList = windowListProvider(options) else {
             windows = []; windowsByApp = [:]; return
         }
         let u1 = CACurrentMediaTime()
@@ -304,7 +315,7 @@ class WindowManager {
 
         // ── Step A2: 获取所有 Space 的窗口（用于补充前台应用的其他 Space 窗口） ──
         let allSpacesOptions: CGWindowListOption = [.excludeDesktopElements]
-        let allSpacesWindowList = CGWindowListCopyWindowInfo(allSpacesOptions, kCGNullWindowID) as? [[String: Any]] ?? []
+        let allSpacesWindowList = windowListProvider(allSpacesOptions) ?? []
         let u1b = CACurrentMediaTime()
         print(String(format: "[TIMING]   A2) all spaces window list:      %.1f ms  (%d entries)", (u1b-u1)*1000, allSpacesWindowList.count))
 
@@ -598,7 +609,7 @@ class WindowManager {
 
     private func bundleIdentifier(for pid: pid_t) -> String? {
         if let bid = bundleIdCache[pid] { return bid }
-        if let app = NSRunningApplication(processIdentifier: pid), let bid = app.bundleIdentifier {
+        if let bid = bundleIdentifierProvider(pid) {
             bundleIdCache[pid] = bid; return bid
         }
         return nil
@@ -753,6 +764,15 @@ class WindowManager {
 
     func getWindowsForApp(bundleId: String) -> [WindowInfo] {
         windowsByApp[bundleId] ?? []
+    }
+
+    func getWindowsForApp(processId: pid_t) -> [WindowInfo] {
+        let bundleId = bundleIdentifier(for: processId)
+        return windows.filter { window in
+            if window.processId == processId { return true }
+            guard let bundleId, !bundleId.isEmpty else { return false }
+            return window.bundleIdentifier == bundleId
+        }
     }
 
     func getCurrentWindowIndex() -> Int? {
